@@ -3,3 +3,10 @@ python-dotenv>=1.0.0
 pyyaml>=6.0.0
 pypdf>=4.0.0
 fonttools
+
+# Structure-Aware Parsing (PyMuPDF tốc độ cao)
+pymupdf>=1.24.0
+pymupdf4llm>=0.0.17
+
+# Structure-Aware Parsing chuyên sâu (Bảng biểu phức tạp & Công thức LaTeX)
+docling>=2.15.0

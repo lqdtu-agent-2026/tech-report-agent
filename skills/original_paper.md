@@ -74,6 +74,8 @@ Keep the review **concise, scannable, and high-signal** (target ~250–400 words
 * **No filler or generic praise:** Skip summarizing the paper's background; go straight to verdict, evidence, and flaws.
 * **Cite inline:** Use compact citations (`p.X`, `Table Y`, `Fig. Z`, `file:line`) instead of prose explanations.
 * **Prioritize impact:** Highlight only the top 2–4 core claims (especially mismatches/unverified ones) and top 3–5 actionable fixes.
+* **Decision consistency:** `Accept` requires `Red Flags: None`, no `Mismatch` claims, no `[Blocking]` items, and all pillars ≥ 4/5; `Minor Revision` requires `Red Flags: None` and all pillars ≥ 3/5; any triggered Red Flag, `Mismatch`, or pillar ≤ 2/5 requires `Major Revision` or `Reject`.
+* **OCR / Extractor artifacts:** If an anomaly is caused by the PDF/OCR extractor, record it ONLY in **Scope / Extraction Notes** for the user; NEVER put it in **Top Action Items / Actionable Revisions** for the authors.
 
 Structure every review strictly using the template below:
 
@@ -84,6 +86,7 @@ Structure every review strictly using the template below:
 * **Decision:** [Accept / Minor Revision / Major Revision / Reject]
 * **Core Takeaway:** [1 sentence: does the evidence/code actually support the main hypothesis?]
 * **Red Flags:** [None OR bulleted list of triggered Red Flags with exact `p.X`/`Table Y`/`file:line` evidence]
+* **Scope / Extraction Notes:** [Omit if clean; otherwise note unread pages or PDF/OCR extractor artifacts for the user—never put extractor issues in Action Items]
 
 ## 2. Core Claim-to-Evidence Check (Top 2–4 Claims)
 | Core Claim (`Sec/p.`) | Evidence (`Table/Fig` or `file:line`) | Status |
