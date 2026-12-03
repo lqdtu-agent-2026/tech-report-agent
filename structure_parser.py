@@ -3,8 +3,13 @@ import importlib.util
 import json
 import os
 import re
+import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import List, Optional
+
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".tex", ".latex", ".md", ".markdown"}
 
 
 REPO_URL_RE = re.compile(
@@ -249,12 +254,21 @@ class StructureAwarePDFParser:
             raise RuntimeError(f"Engine '{req}' chưa được cài đặt trong môi trường Python hiện tại.")
         return req
 
+    @staticmethod
+    def normalize_path(file_path: str | Path) -> Path:
+        """Normalize a user-provided path (strip quotes, handle backslash-escaped spaces, expand ~)."""
+        raw = str(file_path).strip()
+        if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
+            raw = raw[1:-1]
+        raw = raw.replace("\\ ", " ")
+        return Path(raw).expanduser()
+
     def _cache_key(
-        self, clean_path: str, resolved_engine: str, max_pages: int, filter_ocr: bool
+        self, clean_path: Path, resolved_engine: str, max_pages: int, filter_ocr: bool
     ) -> str:
-        stat = os.stat(clean_path)
+        stat = clean_path.stat()
         raw = (
-            f"{os.path.abspath(clean_path)}|{stat.st_mtime_ns}|{stat.st_size}|"
+            f"{clean_path.resolve()}|{stat.st_mtime_ns}|{stat.st_size}|"
             f"{resolved_engine}|{max_pages}|{int(filter_ocr)}"
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -262,11 +276,11 @@ class StructureAwarePDFParser:
     def _load_disk_cache(self, key: str) -> Optional[ParsedDocument]:
         if not self.cache_dir:
             return None
-        cache_file = os.path.join(self.cache_dir, f"{key}.json")
-        if not os.path.exists(cache_file):
+        cache_file = Path(self.cache_dir) / f"{key}.json"
+        if not cache_file.is_file():
             return None
         try:
-            with open(cache_file, "r", encoding="utf-8") as f:
+            with cache_file.open("r", encoding="utf-8") as f:
                 data = json.load(f)
             sections = [ParsedSection(**s) for s in data.pop("sections", [])]
             return ParsedDocument(**data, sections=sections)
@@ -276,26 +290,31 @@ class StructureAwarePDFParser:
     def _save_disk_cache(self, key: str, doc: ParsedDocument) -> None:
         if not self.cache_dir:
             return
-        os.makedirs(self.cache_dir, exist_ok=True)
-        cache_file = os.path.join(self.cache_dir, f"{key}.json")
+        cache_dir_path = Path(self.cache_dir)
+        cache_dir_path.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir_path / f"{key}.json"
         payload = asdict(doc)
-        with open(cache_file, "w", encoding="utf-8") as f:
+        with cache_file.open("w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
 
     def parse(
         self,
-        file_path: str,
+        file_path: str | Path,
         engine: str = "auto",
         max_pages: Optional[int] = None,
         filter_ocr: Optional[bool] = None,
     ) -> ParsedDocument:
-        clean_path = file_path.strip().strip("'\"")
-        if not os.path.exists(clean_path):
-            raise FileNotFoundError(f"Không tìm thấy file tại đường dẫn '{clean_path}'.")
-        if not clean_path.lower().endswith(".pdf"):
-            raise ValueError(f"File '{clean_path}' không phải định dạng .pdf.")
+        clean_path = self.normalize_path(file_path)
+        if not clean_path.is_file():
+            raise FileNotFoundError(f"File not found at path '{clean_path}'.")
+        suffix = clean_path.suffix.lower()
+        if suffix not in SUPPORTED_EXTENSIONS:
+            raise ValueError(
+                f"Unsupported file format '{suffix}' for '{clean_path}'. "
+                f"Supported: {', '.join(sorted(SUPPORTED_EXTENSIONS))}."
+            )
 
-        resolved = self._resolve_engine(engine)
+        resolved = suffix.lstrip(".") if suffix != ".pdf" else self._resolve_engine(engine)
         limit = max_pages or self.default_max_pages
         use_ocr_filter = self.filter_ocr if filter_ocr is None else filter_ocr
         key = self._cache_key(clean_path, resolved, limit, use_ocr_filter)
@@ -307,12 +326,19 @@ class StructureAwarePDFParser:
             self._memory_cache[key] = cached
             return cached
 
-        if resolved == "pymupdf":
-            doc = self._parse_pymupdf(clean_path, limit, use_ocr_filter)
+        clean_path_str = str(clean_path)
+        if suffix == ".docx":
+            doc = self._parse_docx(clean_path_str, limit)
+        elif suffix in {".tex", ".latex"}:
+            doc = self._parse_latex(clean_path_str, limit)
+        elif suffix in {".md", ".markdown"}:
+            doc = self._parse_markdown(clean_path_str, limit)
+        elif resolved == "pymupdf":
+            doc = self._parse_pymupdf(clean_path_str, limit, use_ocr_filter)
         elif resolved == "docling":
-            doc = self._parse_docling(clean_path, limit, use_ocr_filter)
+            doc = self._parse_docling(clean_path_str, limit, use_ocr_filter)
         else:
-            doc = self._parse_pypdf(clean_path, limit, use_ocr_filter)
+            doc = self._parse_pypdf(clean_path_str, limit, use_ocr_filter)
 
         self._memory_cache[key] = doc
         self._save_disk_cache(key, doc)
@@ -515,6 +541,157 @@ class StructureAwarePDFParser:
         return self._finalize_doc(
             file_path, "docling", total_pages, pages, None, use_ocr_filter=use_ocr_filter
         )
+
+    @staticmethod
+    def _paginate_text(text: str, max_chars: int = 3500) -> List[str]:
+        """Split long text into virtual pages on explicit page breaks or paragraph boundaries."""
+        explicit_splits = re.split(r"(?:\f|\\newpage\b|\\clearpage\b|<!--\s*pagebreak\s*-->)", text)
+        pages: List[str] = []
+        for chunk in explicit_splits:
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            if len(chunk) <= max_chars:
+                pages.append(chunk)
+                continue
+            current: List[str] = []
+            current_len = 0
+            for para in chunk.split("\n\n"):
+                para_len = len(para) + 2
+                if current and current_len + para_len > max_chars:
+                    pages.append("\n\n".join(current))
+                    current = [para]
+                    current_len = para_len
+                else:
+                    current.append(para)
+                    current_len += para_len
+            if current:
+                pages.append("\n\n".join(current))
+        return pages or [""]
+
+    @staticmethod
+    def _rows_to_markdown_table(rows: List[List[str]]) -> str:
+        """Format 2D cell matrix into a Markdown table."""
+        if not rows:
+            return ""
+        cols = max(len(r) for r in rows)
+        norm_rows = [r + [""] * (cols - len(r)) for r in rows]
+        header = "| " + " | ".join(c.replace("\n", " ").strip() for c in norm_rows[0]) + " |"
+        sep = "| " + " | ".join(["---"] * cols) + " |"
+        body = [
+            "| " + " | ".join(c.replace("\n", " ").strip() for c in row) + " |"
+            for row in norm_rows[1:]
+        ]
+        return "\n".join([header, sep, *body])
+
+    def _parse_docx(self, file_path: str, max_pages: int) -> ParsedDocument:
+        """Parse DOCX using python-docx if available, else stdlib zipfile + XML."""
+        blocks: List[str] = []
+        if importlib.util.find_spec("docx") is not None:
+            import docx
+
+            document = docx.Document(file_path)
+            for block in document.element.body:
+                tag = block.tag.rsplit("}", 1)[-1]
+                if tag == "p":
+                    para = docx.text.paragraph.Paragraph(block, document)
+                    txt = para.text.strip()
+                    if not txt:
+                        continue
+                    style_name = (para.style.name or "").lower() if para.style else ""
+                    heading_match = re.search(r"heading\s*(\d)", style_name)
+                    if heading_match:
+                        level = min(4, max(1, int(heading_match.group(1))))
+                        blocks.append(f"{'#' * level} {txt}")
+                    else:
+                        blocks.append(txt)
+                elif tag == "tbl":
+                    table = docx.table.Table(block, document)
+                    rows = [[cell.text.strip() for cell in row.cells] for row in table.rows]
+                    md_tbl = self._rows_to_markdown_table(rows)
+                    if md_tbl:
+                        blocks.append(md_tbl)
+            engine_name = "python-docx"
+        else:
+            ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+            with zipfile.ZipFile(file_path) as zf:
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            body = root.find("w:body", ns)
+            if body is not None:
+                for child in body:
+                    tag = child.tag.rsplit("}", 1)[-1]
+                    if tag == "p":
+                        texts = [t.text or "" for t in child.findall(".//w:t", ns)]
+                        txt = "".join(texts).strip()
+                        if not txt:
+                            continue
+                        pstyle = child.find("./w:pPr/w:pStyle", ns)
+                        val = pstyle.attrib.get(f"{{{ns['w']}}}val", "") if pstyle is not None else ""
+                        heading_match = re.search(r"heading\s*(\d)", val, re.IGNORECASE)
+                        if heading_match:
+                            level = min(4, max(1, int(heading_match.group(1))))
+                            blocks.append(f"{'#' * level} {txt}")
+                        else:
+                            blocks.append(txt)
+                    elif tag == "tbl":
+                        rows: List[List[str]] = []
+                        for tr in child.findall("./w:tr", ns):
+                            row_cells: List[str] = []
+                            for tc in tr.findall("./w:tc", ns):
+                                cell_txt = " ".join(
+                                    "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
+                                    for p in tc.findall(".//w:p", ns)
+                                ).strip()
+                                row_cells.append(cell_txt)
+                            if row_cells:
+                                rows.append(row_cells)
+                        md_tbl = self._rows_to_markdown_table(rows)
+                        if md_tbl:
+                            blocks.append(md_tbl)
+            engine_name = "docx-xml"
+
+        full_text = "\n\n".join(blocks)
+        all_pages = self._paginate_text(full_text)
+        pages = all_pages[:max_pages]
+        return self._finalize_doc(
+            file_path, engine_name, len(all_pages), pages, None, use_ocr_filter=False
+        )
+
+    def _parse_markdown(self, file_path: str, max_pages: int) -> ParsedDocument:
+        """Parse Markdown (.md / .markdown) preserving headings, tables, and math."""
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_text = f.read()
+        all_pages = self._paginate_text(raw_text)
+        pages = all_pages[:max_pages]
+        return self._finalize_doc(
+            file_path, "markdown", len(all_pages), pages, None, use_ocr_filter=False
+        )
+
+    def _parse_latex(self, file_path: str, max_pages: int) -> ParsedDocument:
+        """Parse LaTeX (.tex / .latex) converting section commands to Markdown headings."""
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_text = f.read()
+
+        # Strip unescaped LaTeX comments
+        cleaned = re.sub(r"(?<!\\)%[^\n]*", "", raw_text)
+        # Convert sectioning commands to Markdown headings
+        cleaned = re.sub(r"\\chapter\*?\{([^}]+)\}", r"\n# \1\n", cleaned)
+        cleaned = re.sub(r"\\section\*?\{([^}]+)\}", r"\n# \1\n", cleaned)
+        cleaned = re.sub(r"\\subsection\*?\{([^}]+)\}", r"\n## \1\n", cleaned)
+        cleaned = re.sub(r"\\subsubsection\*?\{([^}]+)\}", r"\n### \1\n", cleaned)
+        cleaned = re.sub(r"\\paragraph\*?\{([^}]+)\}", r"\n#### \1\n", cleaned)
+
+        all_pages = self._paginate_text(cleaned)
+        pages = all_pages[:max_pages]
+        doc = self._finalize_doc(
+            file_path, "latex", len(all_pages), pages, None, use_ocr_filter=False
+        )
+        # Count LaTeX tabular environments in addition to Markdown tables
+        latex_tables = len(re.findall(r"\\begin\{tabular\*?\}", cleaned))
+        if latex_tables > doc.table_count:
+            doc.table_count = latex_tables
+        return doc
 
     def _wrap_boundary(self, doc: ParsedDocument, body: str) -> str:
         """Enforce explicit document boundaries and sanitize embedded boundary markers."""
