@@ -218,7 +218,7 @@ class StructureAwarePDFParser:
     def __init__(
         self,
         cache_dir: str = ".parser_cache",
-        default_max_pages: int = 60,
+        default_max_pages: int = 500,
         filter_ocr: bool = True,
     ):
         self.cache_dir = cache_dir
@@ -537,7 +537,7 @@ class StructureAwarePDFParser:
         converter = DocumentConverter()
         result = converter.convert(file_path)
         md_text = result.document.export_to_markdown()
-        pages = [md_text]
+        pages = self._paginate_text(md_text)[:max_pages]
         return self._finalize_doc(
             file_path, "docling", total_pages, pages, None, use_ocr_filter=use_ocr_filter
         )
@@ -730,12 +730,26 @@ class StructureAwarePDFParser:
             lines.append(f"{indent}- **[{sec.section_id}]** {sec.title} (tr. {sec.page_start}–{sec.page_end})")
         return self._wrap_boundary(doc, "\n".join(lines))
 
+    def _truncate_output(self, text: str, max_chars: int) -> str:
+        """Cap returned section/page content to prevent context-window overflow on 100+ page documents."""
+        if max_chars <= 0 or len(text) <= max_chars:
+            return text
+        cut = text.rfind("\n\n", 0, max_chars)
+        if cut < max_chars // 2:
+            cut = max_chars
+        return (
+            f"{text[:cut]}\n\n"
+            f"[OUTPUT TRUNCATED at {cut}/{len(text)} chars to fit context window. "
+            "Request fewer `section_ids` or a smaller `page_start`..`page_end` range (e.g., 10-15 pages per call).]"
+        )
+
     def get_sections_content(
         self,
         doc: ParsedDocument,
         section_ids: Optional[List[str]] = None,
         page_start: Optional[int] = None,
         page_end: Optional[int] = None,
+        max_chars: int = 32000,
     ) -> str:
         if section_ids:
             wanted = {sid.strip().upper() for sid in section_ids}
@@ -749,7 +763,7 @@ class StructureAwarePDFParser:
                 f"## [{s.section_id}] {s.title} (tr. {s.page_start}–{s.page_end})\n{s.content}"
                 for s in matched
             )
-            return self._wrap_boundary(doc, content)
+            return self._wrap_boundary(doc, self._truncate_output(content, max_chars))
 
         if page_start is not None or page_end is not None:
             start = max(1, page_start or 1)
@@ -763,15 +777,15 @@ class StructureAwarePDFParser:
                 f"--- TRANG {p} ---\n{doc.pages[p - 1]}"
                 for p in range(start, end + 1)
             )
-            return self._wrap_boundary(doc, content)
+            return self._wrap_boundary(doc, self._truncate_output(content, max_chars))
 
         content = "\n\n".join(
             f"--- TRANG {p} ---\n{text}"
             for p, text in enumerate(doc.pages, start=1)
         )
-        return self._wrap_boundary(doc, content)
+        return self._wrap_boundary(doc, self._truncate_output(content, max_chars))
 
-    def search_content(self, doc: ParsedDocument, query: str, max_hits: int = 15) -> str:
+    def search_content(self, doc: ParsedDocument, query: str, max_hits: int = 25) -> str:
         q = (query or "").strip()
         if not q:
             return "Từ khóa tìm kiếm trống."

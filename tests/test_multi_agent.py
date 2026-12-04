@@ -5,11 +5,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent import ToolSessionCache, detect_response_language, execute_pdf_tool
+from agent import (
+    ToolSessionCache,
+    check_decision_consistency,
+    compact_messages_for_context,
+    detect_response_language,
+    execute_pdf_tool,
+)
 from multi_agent import (
     GlossaryMemory,
     MultiAgentOrchestrator,
+    SharedState,
+    TerminologyStyleAgent,
     extract_pdf_paths,
+    is_vietnamese_document,
     verify_technical_quotes,
 )
 from structure_parser import ParsedDocument, ParsedSection, StructureAwarePDFParser
@@ -30,7 +39,8 @@ class FakeCompletions:
         if "You are the **Critic & Synthesis Agent**" in system_msg:
             return self._make_msg(
                 "### 1. Executive Summary & Final Recommendation\n**Final Recommendation:** Accept\n\n"
-                "### 3. Major Issues\n- Thiếu baseline so sánh ở Bảng 1 (Trang 2).\n"
+                "### 3. Content/Methodology Issues\n- [Severe] Thiếu baseline so sánh ở Bảng 1 (Trang 2).\n"
+                "### 4. Presentation/Style Issues\n- [Minor] Chưa định nghĩa viết tắt ở Trang 1.\n"
             )
         if "You are the **Terminology & Style Agent**" in system_msg:
             return self._make_msg(
@@ -282,6 +292,122 @@ class TestMultiAgentPipeline(unittest.TestCase):
         self.assertIn("achieves 92.5% accuracy on Dataset X", filtered)
         self.assertNotIn("Dataset Y", filtered)
         self.assertNotIn("without any quote", filtered)
+
+    def test_long_document_over_100_pages_and_section_truncation(self):
+        parser = StructureAwarePDFParser(cache_dir=None)
+        self.assertGreaterEqual(parser.default_max_pages, 300)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            md_path = Path(tmpdir) / "long_report.md"
+            # Build a 120-page document using explicit pagebreak markers
+            pages_md = [
+                f"# Section {i}\nContent for page {i}. " + ("word " * 120)
+                for i in range(1, 121)
+            ]
+            md_path.write_text("\n<!-- pagebreak -->\n".join(pages_md), encoding="utf-8")
+
+            doc = parser.parse(md_path)
+            self.assertEqual(doc.total_pages, 120)
+            self.assertEqual(doc.parsed_pages, 120)
+
+            # Reading a small page slice works cleanly without truncation
+            small_slice = parser.get_sections_content(doc, page_start=105, page_end=107)
+            self.assertIn("TRANG 105", small_slice)
+            self.assertIn("TRANG 107", small_slice)
+            self.assertNotIn("OUTPUT TRUNCATED", small_slice)
+
+            # Reading all 120 pages at once is safely capped to protect the LLM context window
+            huge_read = parser.get_sections_content(doc, max_chars=4000)
+            self.assertIn("OUTPUT TRUNCATED", huge_read)
+
+    def test_tcvn_5707_only_checked_for_vietnamese_input_document(self):
+        en_doc = ParsedDocument(
+            file_path="en.pdf",
+            file_name="en.pdf",
+            engine="pypdf",
+            total_pages=1,
+            parsed_pages=1,
+            pages=["By Trần Bình. This paper proposes a lightweight vision transformer for edge devices."],
+        )
+        vi_doc = ParsedDocument(
+            file_path="vi.pdf",
+            file_name="vi.pdf",
+            engine="pypdf",
+            total_pages=1,
+            parsed_pages=1,
+            pages=["Báo cáo này trình bày phương pháp phân loại ảnh y tế sử dụng mạng nơ-ron tích chập."],
+        )
+        self.assertFalse(is_vietnamese_document({"en.pdf": en_doc}))
+        self.assertTrue(is_vietnamese_document({"vi.pdf": vi_doc}))
+
+        # English paper requested in Vietnamese -> must NOT check TCVN 5707:2007
+        en_client = FakeClient()
+        en_state = SharedState(
+            user_prompt="Đánh giá en.pdf",
+            response_language="Vietnamese",
+            parsed_docs={"en.pdf": en_doc},
+        )
+        TerminologyStyleAgent(llm_client=en_client).run(en_state)
+        en_sys = en_client.chat.completions.calls[0]["messages"][0]["content"]
+        self.assertIn("Do NOT apply or check TCVN 5707:2007", en_sys)
+
+        # Vietnamese paper -> MUST check TCVN 5707:2007
+        vi_client = FakeClient()
+        vi_state = SharedState(
+            user_prompt="Review vi.pdf in English",
+            response_language="English",
+            parsed_docs={"vi.pdf": vi_doc},
+        )
+        TerminologyStyleAgent(llm_client=vi_client).run(vi_state)
+        vi_sys = vi_client.chat.completions.calls[0]["messages"][0]["content"]
+        self.assertIn("check TCVN 5707:2007 formatting rules", vi_sys)
+
+    def test_content_vs_presentation_issue_decision_consistency(self):
+        # 1. Presentation/Style issues only + Minor Revision -> valid (no warning)
+        style_only_minor = (
+            "### 1. Executive Summary & Final Recommendation\n**Final Recommendation:** Minor Revision\n\n"
+            "### 3. Content/Methodology Issues\nNone\n\n"
+            "### 4. Presentation/Style Issues\n- Typo in Section 2.\n- Undefined acronym XYZ.\n"
+        )
+        self.assertEqual(check_decision_consistency(style_only_minor), [])
+
+        # 2. Presentation/Style issues only + Major Revision -> warning (style cannot trigger Major Revision)
+        style_only_major = (
+            "### 1. Executive Summary & Final Recommendation\n**Final Recommendation:** Major Revision\n\n"
+            "### 3. Content/Methodology Issues\nNone\n\n"
+            "### 4. Presentation/Style Issues\n- Formatting error in Table 1.\n"
+        )
+        self.assertTrue(check_decision_consistency(style_only_major))
+
+        # 3. Minor Content issues only + Minor Revision -> valid (no warning)
+        minor_content = (
+            "### 1. Executive Summary & Final Recommendation\n**Final Recommendation:** Minor Revision\n\n"
+            "### 3. Content/Methodology Issues\n- [Minor] Could clarify hyperparameter sensitivity.\n\n"
+            "### 4. Presentation/Style Issues\n- Minor typo.\n"
+        )
+        self.assertEqual(check_decision_consistency(minor_content), [])
+
+        # 4. Severe Content issue + Minor Revision -> warning (must be Major Revision)
+        severe_content_under_rated = (
+            "### 1. Executive Summary & Final Recommendation\n**Final Recommendation:** Minor Revision\n\n"
+            "### 3. Content/Methodology Issues\n- [Severe] Data leakage between train and test splits.\n"
+        )
+        self.assertTrue(check_decision_consistency(severe_content_under_rated))
+
+    def test_compact_messages_for_context_preserves_recent_tools(self):
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "tool", "tool_call_id": "1", "content": "OLD_1 " * 400},
+            {"role": "tool", "tool_call_id": "2", "content": "OLD_2 " * 400},
+            {"role": "tool", "tool_call_id": "3", "content": "RECENT " * 200},
+        ]
+        compacted = compact_messages_for_context(msgs, max_context_chars=2500, keep_recent_tools=1)
+        self.assertEqual(compacted[0]["content"], "sys")
+        self.assertEqual(compacted[1]["content"], "usr")
+        self.assertIn("Earlier tool output trimmed", compacted[2]["content"])
+        self.assertIn("Earlier tool output trimmed", compacted[3]["content"])
+        self.assertEqual(compacted[4]["content"], "RECENT " * 200)
 
 
 if __name__ == "__main__":

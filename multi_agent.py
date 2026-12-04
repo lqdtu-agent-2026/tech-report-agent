@@ -11,9 +11,11 @@ from agent import (
     MODEL,
     SHARED_GUARDRAILS,
     ToolSessionCache,
+    VIETNAMESE_DIACRITICS_RE,
     build_pdf_tools,
     check_decision_consistency,
     client as default_client,
+    compact_messages_for_context,
     detect_response_language,
     discover_skills,
     execute_pdf_tool,
@@ -313,6 +315,26 @@ def verify_technical_quotes(
     return "\n".join(kept_lines).strip(), removed_count
 
 
+def is_vietnamese_document(parsed_docs: Dict[str, ParsedDocument], min_diacritics: int = 15) -> bool:
+    """Detect whether the input document itself is written in Vietnamese."""
+    if not parsed_docs:
+        return False
+    sample_chunks: List[str] = []
+    total_len = 0
+    for doc in parsed_docs.values():
+        for page in doc.pages[:5]:
+            if not page:
+                continue
+            sample_chunks.append(page)
+            total_len += len(page)
+            if total_len >= 12000:
+                break
+        if total_len >= 12000:
+            break
+    sample = "\n".join(sample_chunks)
+    return len(VIETNAMESE_DIACRITICS_RE.findall(sample)) >= min_diacritics
+
+
 def _language_directive(language: str) -> str:
     """Return a strict output language instruction for worker and critic agents."""
     return (
@@ -354,7 +376,7 @@ class BaseWorkerAgent:
         for _ in range(self.max_steps):
             kwargs: Dict[str, Any] = {
                 "model": self.model,
-                "messages": messages,
+                "messages": compact_messages_for_context(messages),
             }
             if tools:
                 kwargs["tools"] = tools
@@ -386,7 +408,7 @@ class BaseWorkerAgent:
                     }
                 )
 
-        return f"[{self.role_name}] Đã đạt giới hạn {self.max_steps} bước xử lý."
+        return f"[{self.role_name}] Reached the maximum limit of {self.max_steps} processing steps."
 
 
 class ParserRouterAgent(BaseWorkerAgent):
@@ -471,13 +493,21 @@ class ParserRouterAgent(BaseWorkerAgent):
 
 
 class TerminologyStyleAgent(BaseWorkerAgent):
-    """Agent 2: Checks terminology consistency, TCVN 5707:2007 formatting, and proposes rewrites."""
+    """Agent 2: Checks terminology consistency, academic formatting (TCVN 5707:2007 for Vietnamese manuscripts), and proposes rewrites."""
 
     role_name = "TerminologyStyleAgent"
 
     def run(self, state: SharedState) -> str:
         """Audit terminology, formatting, and produce concrete Before -> After edit suggestions."""
         lang_rule = _language_directive(state.response_language)
+        is_vn_doc = is_vietnamese_document(state.parsed_docs)
+        formatting_rule = (
+            "2. **Formatting & Academic Style (including TCVN 5707:2007):** The input document is in Vietnamese; "
+            "check TCVN 5707:2007 formatting rules alongside section numbering, table/figure captions, citation format, and unclear or non-academic phrasing."
+            if is_vn_doc
+            else "2. **Formatting & Academic Style:** Check section numbering, table/figure captions, citation format, and unclear or non-academic phrasing. "
+            "Do NOT apply or check TCVN 5707:2007 because the input document is not in Vietnamese."
+        )
         system_prompt = f"""{lang_rule}
 
 You are the **Terminology & Style Agent** in a Multi-Agent technical report review system.
@@ -485,8 +515,8 @@ Your specialized responsibilities:
 1. **Terminology Consistency (Global Glossary Check):** Using the provided Global Glossary Memory and cross-checking via `search_pdf_content` / `read_pdf_section`, identify:
    - Domain-specific or newly proposed acronyms/methods (e.g., `CIELAB`, `CLAHE`, `LGFF`, `SE`, `SRA`) used without an explicit definition on first occurrence.
    - Inconsistent term variants for the same concept (inconsistent capitalization, hyphenation, or mixed terminology).
-   - **STRICT ALLOWLIST (DO NOT BE OVER-PEDANTIC):** NEVER require authors to define standard CS/AI/hardware terms or metrics on first use, including: `RGB`, `GPU`, `CPU`, `RAM`, `VRAM`, `IEEE`, `ARM`, `INT8`, `FP16`, `FP32`, `FLOPs`, `GFLOPs`, `FPS`, `Adam`, `AdamW`, `SGD`, `ReLU`, `Softmax`, `CNN`, `RNN`, `MLP`, `F1`, `F1-Score`, `AUC`, `ROC`, `IoU`, `lr`, `batch size`. Flagging these is strictly forbidden.
-2. **Formatting & Academic Style (including TCVN 5707:2007 for Vietnamese reports):** Check section numbering, table/figure captions, citation format, and unclear or non-academic phrasing.
+   - **STRICT ALLOWLIST (DO NOT BE OVER-PEDANTIC):** NEVER require authors to define standard CS/AI/hardware terms or metrics on first use, including: `RGB`, `GPU`, `CPU`, `RAM`, `VRAM`, `IEEE`, `ARM`, `INT8`, `FP16`, `FP32`, `FLOPs`, `GFLOPS`, `FPS`, `Adam`, `AdamW`, `SGD`, `ReLU`, `Softmax`, `CNN`, `RNN`, `MLP`, `F1`, `F1-Score`, `AUC`, `ROC`, `IoU`, `lr`, `batch size`. Flagging these is strictly forbidden.
+{formatting_rule}
 3. **Actionable Edit Suggestions (Before -> After):** For each notable issue, provide a concrete rewrite:
    - **Location:** (Section / Page)
    - **Original (Before):** "..."
@@ -511,6 +541,7 @@ Respond strictly in **{state.response_language}**. Never fabricate numbers or ci
             f"=== GLOBAL GLOSSARY MEMORY ===\n{state.glossary.to_prompt_context()}\n\n"
             f"=== UNDEFINED ACRONYMS TO VERIFY ===\n{undefined_note}\n\n"
             "Selectively read key sections (Introduction, Methodology, Conclusion) with `read_pdf_section` "
+            "(for 100+ page documents, read in batches of 2–4 sections or 10–15 pages per call) "
             "or verify terms with `search_pdf_content`, then output your terminology, formatting, and edit-suggestion report."
         )
 
@@ -553,7 +584,9 @@ Your specialized responsibilities:
         user_content = (
             f"User request: {state.user_prompt}\n\n"
             f"=== DOCUMENT STRUCTURE OVERVIEW ===\n{overviews}\n\n"
-            "Read the core sections using `read_pdf_section` / `search_pdf_content` and perform a rigorous technical audit."
+            "Read the core sections using `read_pdf_section` / `search_pdf_content` "
+            "(for 100+ page documents, read in batches of 2–4 sections or 10–15 pages per call) "
+            "and perform a rigorous technical audit."
         )
 
         tools = build_pdf_tools(skills=None, include_inspect=False, include_load_skill=False) if state.parsed_docs else None
@@ -580,16 +613,17 @@ You are the **Critic & Synthesis Agent** — the final reviewer in the Multi-Age
 Your responsibilities:
 1. Synthesize the reports from **Terminology & Style Agent** and **Technical Logic & Evidence Agent**, removing duplicates and contradictions.
 2. **OCR, Scope & Efficiency Calibration:**
-   - Any suspected PDF font/OCR extraction artifacts or page-cutoff omissions (`parsed_pages`) MUST go ONLY under **Scope / Extraction Notes**, NEVER under **Major Issues** or **Actionable Edit Suggestions**.
-   - **Lightweight / Real-Time Latency Nuance:** Do NOT escalate small latency differences (e.g., 14.2 ms vs. 12.8 ms, ~70 FPS on edge devices) into a `Major Issue` or "contradiction to lightweight" when the model delivers substantially higher accuracy while remaining well within real-time throughput (>= 30 FPS).
-3. **Decision Consistency:**
-   - If `Major Issues > 0` → Final Recommendation MUST be `Major Revision` (or `Credible with Major Caveats` / `Reject`).
-   - Only yield `Accept` / `Credible` / `Minor Revision` when `Major Issues` is empty or `None`.
+   - Any suspected PDF font/OCR extraction artifacts or page-cutoff omissions (`parsed_pages`) MUST go ONLY under **Scope / Extraction Notes**, NEVER under **Content/Methodology Issues** or **Actionable Edit Suggestions**.
+   - **Lightweight / Real-Time Latency Nuance:** Do NOT escalate small latency differences (e.g., 14.2 ms vs. 12.8 ms, ~70 FPS on edge devices) into a `[Severe]` Content/Methodology issue or "contradiction to lightweight" when the model delivers substantially higher accuracy while remaining well within real-time throughput (>= 30 FPS).
+3. **Content-Driven Decision Consistency:**
+   - Classify every issue into either **Content/Methodology Issues** (logic, methodology, experiments, data/metrics) or **Presentation/Style Issues** (spelling, acronyms, formatting, phrasing).
+   - **ONLY `[Severe]` Content/Methodology Issues** may trigger `Major Revision` (or `Credible with Major Caveats` / `Reject`).
+   - If there are only **Presentation/Style Issues** or `[Minor]` Content/Methodology issues, Final Recommendation MUST be `Minor Revision` or `Accept` / `Credible` — never `Major Revision`.
 4. **Standard Output Structure (strictly in {state.response_language}):**
    - **1. Executive Summary & Final Recommendation**
    - **2. 7-Pillar Evaluation Matrix** (if scoring data is available)
-   - **3. Major Issues** (clear bullet list or `None`)
-   - **4. Minor Issues**
+   - **3. Content/Methodology Issues** (clear bullet list tagged `[Severe]` or `[Minor]`, or `None`)
+   - **4. Presentation/Style Issues** (spelling, acronyms, formatting; clear bullet list or `None`)
    - **5. Actionable Edit Suggestions (Before -> Suggested Revision)**
    - **6. Global Glossary Consistency Summary**
    - **7. Scope / Extraction Notes**
@@ -631,8 +665,8 @@ class MultiAgentOrchestrator:
         self.skills = discover_skills(skills_dir)
         self.parallel_workers = parallel_workers
         self.parser_router = ParserRouterAgent(llm_client=llm_client, model=model, max_steps=2)
-        self.terminology_agent = TerminologyStyleAgent(llm_client=llm_client, model=model, max_steps=6)
-        self.technical_agent = TechnicalLogicAgent(llm_client=llm_client, model=model, max_steps=8)
+        self.terminology_agent = TerminologyStyleAgent(llm_client=llm_client, model=model, max_steps=16)
+        self.technical_agent = TechnicalLogicAgent(llm_client=llm_client, model=model, max_steps=20)
         self.critic_agent = CriticAgent(llm_client=llm_client, model=model, max_steps=2)
 
     def run(self, user_prompt: str, engine: Optional[str] = None) -> SharedState:
